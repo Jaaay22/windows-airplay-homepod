@@ -7,25 +7,26 @@ Windows can't send AirPlay on its own, and a HomePod requires the encrypted AirP
 handshake (HomeKit transient pairing) — which is why most "free" tools don't work with it.
 HomePod Cast captures your system audio via WASAPI loopback and streams it over AirPlay 2.
 
-```
-  ◯  (tray icon: ring = stopped, ● dot = streaming)
-  ┌──────────────────────┐
-  │ ■ Stopped         ✓  │   ← single-tick: exactly one is true
-  │ ▶ Living Room        │
-  │ ▶ Kitchen            │
-  │ Settings…            │   ← volume slider + custom toggle hotkey
-  │ Quit                 │
-  └──────────────────────┘
-```
+## Source and attribution
+
+This project uses source code from [Windows AirPlay HomePod by iakacer](https://github.com/iakacer/windows-airplay-homepod).
+On 2026-11-21, I used AI assistance to modify the Windows app, including the control panel,
+device scanning, system-tray menu, and startup preferences.
+
+The original HomePod Cast project builds on the AirPlay 2 sender stack from
+[airplay2-rs by Luke McGartland](https://github.com/lmcgartland/airplay2-rs), which provides
+discovery, HomeKit pairing, encryption, audio transport, and timing. It adds the Windows
+capture and tray app in `crates/homepod-cast` and Windows portability changes in
+`crates/airplay-audio`.
 
 ## Features
 
-- One-click streaming to any AirPlay 2 speaker from the system tray
-- Tray icon shows state at a glance (hollow ring = stopped, filled dot = streaming)
-- Single-selection menu — pick a speaker or **Stopped**, the tick follows reality
-- **Volume slider** in Settings — applies live, connects at a low 25% (no jump-scare), and remembers your last setting
-- **Custom global hotkey** to toggle on/off from anywhere — press your own combo in Settings (defaults to **Ctrl+Alt+H**), remembered across restarts
-- Single ~11 MB executable, no installer, starts stopped
+- Dark Windows control panel with streaming status, device selection, and on-demand rescanning
+- System-tray menu with device selection, streaming controls, and volume presets
+- Live volume slider with a default of 25% and a saved volume preference
+- Custom global shortcut to start or stop streaming (default **Ctrl+Alt+H**)
+- Optional launch at sign-in and minimize-to-tray behavior
+- Standalone Windows executable that starts with streaming off
 
 ## Requirements
 
@@ -36,11 +37,12 @@ HomePod Cast captures your system audio via WASAPI loopback and streams it over 
 
 ## Usage
 
-1. Run `homepod-cast.exe` — a teal icon appears in the tray (it starts stopped).
-2. Right-click → pick your speaker. Play anything; it comes out of the speaker.
-3. Right-click → **Settings…** to drag the volume slider (applies live) or set your own
-   toggle hotkey (click the box, press the keys, click **Save shortcut**).
-4. Click **■ Stopped** to stop, or press your hotkey to toggle on/off from anywhere.
+1. Run `homepod-cast.exe` to open the control panel and add the system-tray icon.
+   Left-click the tray icon to reopen the panel.
+2. Select your speaker and click **开始串流 (Start)**. Click **重新搜索** to scan again.
+3. Adjust the volume in the panel or use the tray menu presets. To change the global
+   shortcut, enter a key combination and click **保存快捷键**.
+4. Click **停止串流 (Stop)** or press your global shortcut to stop streaming.
 
 If the speaker never appears or audio won't start, allow the app through the firewall
 (run as admin, adjust the path):
@@ -69,17 +71,7 @@ copies it to `dist/HomePod Cast.exe`.
 - Audio is sent as ALAC over AirPlay 2 with NTP timing; a ~2 s keepalive keeps the session
   alive so playback doesn't drop.
 
-## How it relates to airplay2-rs
-
-This repo is a fork of [**airplay2-rs**](https://github.com/lmcgartland/airplay2-rs), which
-implements the AirPlay 2 sender stack (discovery, HomeKit pairing, encryption, ALAC/RTP,
-timing). HomePod Cast adds:
-
-- `crates/homepod-cast` — the Windows capture + tray application
-- Minor Windows-portability patches to `crates/airplay-audio` (cross-platform socket QoS in
-  `rtp.rs`; `fdk-aac` made an optional `aac` feature, since it won't build on GCC ≥ 14 and
-  HomePod uses ALAC)
-
 ## License
 
-GPL-2.0, inherited from airplay2-rs. See [`LICENSE`](LICENSE).
+This project is distributed under the GNU General Public License, version 2 (GPL-2.0).
+See [`LICENSE`](LICENSE) for the full license text.

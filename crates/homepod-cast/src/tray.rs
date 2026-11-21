@@ -1,4 +1,6 @@
 //! System tray UI and application event orchestration.
+//!
+//! Modified for the AI-assisted HomePod Cast changes on 2026-11-21.
 
 use std::sync::mpsc::channel;
 use std::time::Duration;

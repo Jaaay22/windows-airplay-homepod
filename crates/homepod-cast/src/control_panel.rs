@@ -1,4 +1,6 @@
 //! Modern Win32 Control Panel and Settings window for HomePod Cast.
+//!
+//! Added for the AI-assisted HomePod Cast changes on 2026-11-21.
 
 use std::ffi::c_void;
 use std::sync::mpsc::Sender;

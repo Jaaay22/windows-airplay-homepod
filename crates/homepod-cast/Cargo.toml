@@ -1,3 +1,4 @@
+# Modified for the AI-assisted HomePod Cast changes on 2026-11-21.
 [package]
 name = "homepod-cast"
 version = "0.1.0"
