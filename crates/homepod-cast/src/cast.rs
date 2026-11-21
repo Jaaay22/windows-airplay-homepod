@@ -16,68 +16,66 @@ use airplay_core::{AudioCodec, AudioFormat, StreamConfig};
 use airplay_discovery::{Discovery, ServiceBrowser};
 use wasapi::{initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
+pub use crate::config::DEFAULT_VOLUME;
+
 /// Capture/stream sample rate and layout. WASAPI autoconverts the system mix to
 /// this, so the live decoder receives it as-is (no resampling on our side).
 const RATE: u32 = 44_100;
 const CHANNELS: u8 = 2;
 
-/// HomePod volume (0.0–1.0) used on first connect, kept low so it doesn't blast.
-pub const DEFAULT_VOLUME: f32 = 0.25;
-
-fn volume_file() -> Option<std::path::PathBuf> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    Some(std::path::Path::new(&appdata).join("HomePodCast").join("volume.txt"))
+/// A user-friendly representation of a discovered AirPlay receiver.
+#[derive(Clone, Debug)]
+pub struct DiscoveredDevice {
+    pub name: String,
+    pub model: String,
+    pub friendly_model: String,
+    pub ip: String,
+    pub raw_device: Device,
 }
 
-/// Load the last-used volume (0.0–1.0), or [`DEFAULT_VOLUME`] if none saved.
-pub fn load_volume() -> f32 {
-    volume_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .map(|v| v.clamp(0.0, 1.0))
-        .unwrap_or(DEFAULT_VOLUME)
-}
-
-/// Persist the chosen volume so it's remembered across runs.
-pub fn save_volume(v: f32) {
-    if let Some(p) = volume_file() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(p, format!("{:.3}", v.clamp(0.0, 1.0)));
-    }
-}
-
-fn hotkey_file() -> Option<std::path::PathBuf> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    Some(std::path::Path::new(&appdata).join("HomePodCast").join("hotkey.txt"))
-}
-
-/// Load the saved global toggle hotkey as `(modifiers, virtual_key)` in the
-/// form expected by `RegisterHotKey`, or `None` if nothing is saved yet.
-pub fn load_hotkey() -> Option<(u32, u32)> {
-    let s = std::fs::read_to_string(hotkey_file()?).ok()?;
-    let (m, v) = s.trim().split_once(',')?;
-    Some((m.trim().parse().ok()?, v.trim().parse().ok()?))
-}
-
-/// Persist the global toggle hotkey (`RegisterHotKey` modifiers + virtual key).
-pub fn save_hotkey(mods: u32, vk: u32) {
-    if let Some(p) = hotkey_file() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(p, format!("{mods},{vk}"));
+pub fn get_friendly_model_name(model: &str) -> String {
+    if model.starts_with("AudioAccessory1,") {
+        "HomePod (第1代)".to_string()
+    } else if model.starts_with("AudioAccessory5,") {
+        "HomePod mini".to_string()
+    } else if model.starts_with("AudioAccessory6,") {
+        "HomePod (第2代)".to_string()
+    } else if model.starts_with("AppleTV") {
+        "Apple TV".to_string()
+    } else if model.starts_with("AirPort") {
+        "AirPort Express".to_string()
+    } else if !model.is_empty() {
+        model.to_string()
+    } else {
+        "AirPlay 音箱".to_string()
     }
 }
 
 /// Discover AirPlay 2 audio devices on the LAN, HomePods first.
-pub async fn discover(timeout: Duration) -> anyhow::Result<Vec<Device>> {
+pub async fn discover(timeout: Duration) -> anyhow::Result<Vec<DiscoveredDevice>> {
     let browser = ServiceBrowser::new()?;
     let mut devices = browser.scan(timeout).await?;
     devices.retain(|d| d.supports_airplay2() && d.addresses.iter().any(|a| a.is_ipv4()));
     devices.sort_by_key(|d| u8::from(!d.model.starts_with("AudioAccessory")));
-    Ok(devices)
+
+    let mut result = Vec::new();
+    for d in devices {
+        let ip = d
+            .addresses
+            .iter()
+            .find(|a| a.is_ipv4())
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        let friendly_model = get_friendly_model_name(&d.model);
+        result.push(DiscoveredDevice {
+            name: d.name.clone(),
+            model: d.model.clone(),
+            friendly_model,
+            ip,
+            raw_device: d,
+        });
+    }
+    Ok(result)
 }
 
 /// An active stream to one device: the AirPlay connection plus the background
@@ -189,7 +187,7 @@ fn run_capture(sender: LiveFrameSender, stop: Arc<AtomicBool>) -> anyhow::Result
     // Render device + Capture direction + Shared mode => loopback. autoconvert
     // gives us 44.1 kHz / stereo / f32 regardless of the device's mix format.
     let format = WaveFormat::new(32, 32, &SampleType::Float, RATE as usize, CHANNELS as usize, None);
-    let (_default_period, min_period) = audio_client.get_periods()?;
+    let (_default_period, min_period) = audio_client.get_device_period()?;
     let mode = StreamMode::EventsShared {
         autoconvert: true,
         buffer_duration_hns: min_period,

@@ -1,54 +1,31 @@
-//! System-tray UI.
-//!
-//! The tray (main thread) renders state and turns clicks / the global hotkey
-//! into commands. A dedicated control thread owns the tokio runtime and the
-//! active streaming session, and reports the *true* state back so the icon and
-//! check marks stay correct (e.g. if a connection fails).
-//!
-//! Volume and the global toggle hotkey are configured in a small native
-//! settings window (see [`crate::settings_window`]): the slider applies volume
-//! live, and Save reports a new hotkey which the main thread re-registers.
+//! System tray UI and application event orchestration.
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG,
+    DispatchMessageW, GetWindowLongPtrW, PeekMessageW, PostQuitMessage, TranslateMessage, MSG,
+    PM_REMOVE,
 };
 
-use crate::cast;
-use crate::settings_window;
+use crate::cast::DiscoveredDevice;
+use crate::config;
+use crate::control;
+use crate::control_panel::{self, PanelState};
+use crate::types::{CastStatus, Cmd, ControlEvent};
 
 const WM_HOTKEY: u32 = 0x0312;
-const PM_REMOVE: u32 = 0x0001;
 const MOD_ALT: u32 = 0x0001;
 const MOD_CONTROL: u32 = 0x0002;
 const MOD_NOREPEAT: u32 = 0x4000;
 const HOTKEY_ID: i32 = 1;
 
-/// Default global toggle hotkey: Ctrl+Alt+H (used until the user picks one).
 const DEFAULT_HOTKEY_MODS: u32 = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
 const DEFAULT_HOTKEY_VK: u32 = 0x48; // 'H'
 
-/// Commands sent from the tray to the control thread.
-enum Cmd {
-    Start(usize),
-    Stop,
-    SetVolume(f32),
-    Quit,
-}
-
-/// True state reported by the control thread back to the tray.
-enum Status {
-    Streaming(usize),
-    Stopped,
-}
-
-/// Register the given hotkey as the global toggle (unregistering any prior one).
-/// `vk == 0` disables the hotkey.
 fn set_hotkey(mods: u32, vk: u32) {
     unsafe {
         UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
@@ -58,84 +35,189 @@ fn set_hotkey(mods: u32, vk: u32) {
     }
 }
 
-pub fn run() -> anyhow::Result<()> {
-    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
-    let (dev_tx, dev_rx) = std::sync::mpsc::channel::<Vec<String>>();
-    let (status_tx, status_rx) = std::sync::mpsc::channel::<Status>();
-    // New hotkey chosen in the settings window -> main thread re-registers it.
-    let (hk_tx, hk_rx) = std::sync::mpsc::channel::<(u32, u32)>();
+struct MenuMap {
+    pub menu: Menu,
+    pub toggle_id: MenuId,
+    pub rescan_id: MenuId,
+    pub panel_id: MenuId,
+    pub quit_id: MenuId,
+    pub device_items: Vec<(MenuId, usize)>,
+    pub mute_id: MenuId,
+    pub vol_25_id: MenuId,
+    pub vol_50_id: MenuId,
+    pub vol_75_id: MenuId,
+    pub vol_100_id: MenuId,
+}
 
-    // Control thread: scans for devices, then owns the streaming session.
-    let control = std::thread::spawn(move || control_loop(cmd_rx, dev_tx, status_tx));
-
-    // Wait for the initial device scan.
-    let names = dev_rx.recv_timeout(Duration::from_secs(8)).unwrap_or_default();
-
-    // --- Build the menu ---
+fn build_tray_menu(
+    status: &CastStatus,
+    devices: &[DiscoveredDevice],
+    volume: f32,
+) -> anyhow::Result<MenuMap> {
     let menu = Menu::new();
 
-    // Single-selection group: "Stopped" + one item per device. Starts stopped.
-    let off_check = CheckMenuItem::new("\u{25A0}  Stopped", true, true, None);
-    menu.append(&off_check)?;
+    // 1. Status header
+    let status_str = match status {
+        CastStatus::Streaming(_, name) => format!("● 正在串流: {name}"),
+        CastStatus::Connecting(name) => format!("🟡 正在连接: {name}..."),
+        CastStatus::Stopped => "○ 待机中 (未连接音箱)".to_string(),
+        CastStatus::Error(_) => "🔴 连接异常".to_string(),
+    };
+    let header = MenuItem::new(status_str, false, None);
+    menu.append(&header)?;
+
+    // 2. Primary action toggle
+    let (toggle_text, toggle_enabled) = match status {
+        CastStatus::Streaming(_, _) => ("■ 停止串流 (Stop)", true),
+        CastStatus::Connecting(_) => ("连接中...", false),
+        CastStatus::Stopped | CastStatus::Error(_) => ("▶ 快速开始串流 (Start)", !devices.is_empty()),
+    };
+    let toggle_item = MenuItem::new(toggle_text, toggle_enabled, None);
+    let toggle_id = toggle_item.id().clone();
+    menu.append(&toggle_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
 
-    let mut device_checks: Vec<CheckMenuItem> = Vec::new();
-    let mut device_ids: Vec<(MenuId, usize)> = Vec::new();
-    if names.is_empty() {
-        let none = MenuItem::new("No AirPlay devices found", false, None);
-        menu.append(&none)?;
+    // 3. Devices list
+    let mut device_items = Vec::new();
+    let current_streaming_idx = match status {
+        CastStatus::Streaming(idx, _) => Some(*idx),
+        _ => None,
+    };
+
+    if devices.is_empty() {
+        let no_dev = MenuItem::new("未发现 AirPlay 音箱", false, None);
+        menu.append(&no_dev)?;
     } else {
-        for (i, name) in names.iter().enumerate() {
-            let item = CheckMenuItem::new(format!("\u{25B6}  {name}"), true, false, None);
-            device_ids.push((item.id().clone(), i));
+        for (i, d) in devices.iter().enumerate() {
+            let label = format!("🔊 {}  ({})", d.name, d.friendly_model);
+            let is_checked = current_streaming_idx == Some(i);
+            let item = CheckMenuItem::new(label, true, is_checked, None);
+            device_items.push((item.id().clone(), i));
             menu.append(&item)?;
-            device_checks.push(item);
         }
     }
+
+    let rescan_item = MenuItem::new("🔄 重新搜索设备 (Scan)", true, None);
+    let rescan_id = rescan_item.id().clone();
+    menu.append(&rescan_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
 
-    // Settings: opens a window with a volume slider and a hotkey capture box.
-    let settings_item = MenuItem::new("Settings\u{2026}", true, None);
-    menu.append(&settings_item)?;
-    let settings_id = settings_item.id().clone();
+    // 4. Volume Submenu
+    let vol_sub = Submenu::new("🔊 快速音量设置 (Volume)", true);
+    let pct = (volume.clamp(0.0, 1.0) * 100.0).round() as i32;
+    let vol_hdr = MenuItem::new(format!("当前音量: {pct}%"), false, None);
+    vol_sub.append(&vol_hdr)?;
+    vol_sub.append(&PredefinedMenuItem::separator())?;
+
+    let mute_item = MenuItem::new("🔇 静音 (0%)", true, None);
+    let vol_25 = MenuItem::new("🔈 25% (推荐舒适音量)", true, None);
+    let vol_50 = MenuItem::new("🔉 50%", true, None);
+    let vol_75 = MenuItem::new("🔊 75%", true, None);
+    let vol_100 = MenuItem::new("🔊 100%", true, None);
+
+    let mute_id = mute_item.id().clone();
+    let vol_25_id = vol_25.id().clone();
+    let vol_50_id = vol_50.id().clone();
+    let vol_75_id = vol_75.id().clone();
+    let vol_100_id = vol_100.id().clone();
+
+    vol_sub.append(&mute_item)?;
+    vol_sub.append(&vol_25)?;
+    vol_sub.append(&vol_50)?;
+    vol_sub.append(&vol_75)?;
+    vol_sub.append(&vol_100)?;
+    menu.append(&vol_sub)?;
+
     menu.append(&PredefinedMenuItem::separator())?;
 
-    let quit_item = MenuItem::new("Quit", true, None);
-    menu.append(&quit_item)?;
+    // 5. Open Control Panel & Quit
+    let panel_item = MenuItem::new("🎛️ 打开控制面板与设置... (Panel)", true, None);
+    let panel_id = panel_item.id().clone();
+    menu.append(&panel_item)?;
+
+    let quit_item = MenuItem::new("❌ 退出程序 (Quit)", true, None);
     let quit_id = quit_item.id().clone();
-    let off_id = off_check.id().clone();
+    menu.append(&quit_item)?;
+
+    Ok(MenuMap {
+        menu,
+        toggle_id,
+        rescan_id,
+        panel_id,
+        quit_id,
+        device_items,
+        mute_id,
+        vol_25_id,
+        vol_50_id,
+        vol_75_id,
+        vol_100_id,
+    })
+}
+
+pub fn run(start_minimized: bool) -> anyhow::Result<()> {
+    let (cmd_tx, cmd_rx) = channel::<Cmd>();
+    let (event_tx, event_rx) = channel::<ControlEvent>();
+    let (hk_tx, hk_rx) = channel::<(u32, u32)>();
+
+    // Start background control thread
+    let control_handle = std::thread::spawn(move || {
+        control::run(cmd_rx, event_tx);
+    });
+
+    let (mut cur_mods, mut cur_vk) =
+        config::load_hotkey().unwrap_or((DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK));
+    set_hotkey(cur_mods, cur_vk);
+
+    let mut current_volume = config::load_volume();
+    let mut current_status = CastStatus::Stopped;
+    let mut current_devices: Vec<DiscoveredDevice> = Vec::new();
+    let mut last_selected_idx: usize = 0;
+
+    // Create the Control Panel window
+    let panel_hwnd = control_panel::create_panel(
+        cmd_tx.clone(),
+        hk_tx.clone(),
+        current_volume,
+        cur_mods,
+        cur_vk,
+    );
+
+    if !start_minimized {
+        unsafe { control_panel::show_panel(panel_hwnd) };
+    }
+
+    // Build initial tray menu
+    let mut menu_map = build_tray_menu(&current_status, &current_devices, current_volume)?;
 
     let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("HomePod Cast — stream PC audio to AirPlay")
+        .with_menu(Box::new(menu_map.menu.clone()))
+        .with_tooltip("HomePod Cast — 空闲 (单击打开控制面板)")
         .with_icon(make_icon(false))
         .build()?;
 
-    // Register the saved toggle hotkey (or the default if none saved yet).
-    let (mut cur_mods, mut cur_vk) =
-        cast::load_hotkey().unwrap_or((DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK));
-    set_hotkey(cur_mods, cur_vk);
-
-    let menu_rx = tray_icon::menu::MenuEvent::receiver();
-
-    // UI state (optimistic; corrected by Status from the control thread).
-    let mut active: Option<usize> = None; // None = stopped
-    let mut last_device: usize = 0; // hotkey target when toggling on
+    let menu_channel = tray_icon::menu::MenuEvent::receiver();
+    let tray_channel = TrayIconEvent::receiver();
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     let mut quit = false;
+
     while !quit {
-        // Pump Windows messages (drives the tray + delivers WM_HOTKEY).
+        // 1. Pump Windows messages (drives window events + hotkeys)
         while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
             if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
-                if active.is_some() {
-                    let _ = cmd_tx.send(Cmd::Stop);
-                    active = None;
-                } else if !device_checks.is_empty() {
-                    let _ = cmd_tx.send(Cmd::Start(last_device));
-                    active = Some(last_device);
+                // Global Hotkey pressed: toggle streaming
+                match &current_status {
+                    CastStatus::Streaming(_, _) => {
+                        let _ = cmd_tx.send(Cmd::Stop);
+                    }
+                    _ => {
+                        if !current_devices.is_empty() {
+                            let _ = cmd_tx.send(Cmd::Start(last_selected_idx));
+                        } else {
+                            let _ = cmd_tx.send(Cmd::Rescan);
+                        }
+                    }
                 }
-                apply_state(&off_check, &device_checks, &tray, active);
             }
             unsafe {
                 TranslateMessage(&msg);
@@ -143,161 +225,159 @@ pub fn run() -> anyhow::Result<()> {
             }
         }
 
-        // Menu clicks.
-        while let Ok(ev) = menu_rx.try_recv() {
-            if ev.id == quit_id {
-                let _ = cmd_tx.send(Cmd::Quit);
-                quit = true;
-            } else if ev.id == off_id {
-                if active.is_some() {
-                    let _ = cmd_tx.send(Cmd::Stop);
-                    active = None;
+        // 2. Tray Icon Click Events (Left click opens Control Panel!)
+        while let Ok(tray_ev) = tray_channel.try_recv() {
+            match tray_ev {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    unsafe { control_panel::show_panel(panel_hwnd) };
                 }
-                apply_state(&off_check, &device_checks, &tray, active);
-            } else if ev.id == settings_id {
-                // Open the settings window: volume applies live via Cmd::SetVolume,
-                // a chosen hotkey comes back on hk_tx for the main thread to register.
-                let vol_tx = cmd_tx.clone();
-                let hotkey_tx = hk_tx.clone();
-                settings_window::open(
-                    cast::load_volume(),
-                    cur_mods,
-                    cur_vk,
-                    move |v| {
-                        let _ = vol_tx.send(Cmd::SetVolume(v));
-                    },
-                    move |m, vk| {
-                        let _ = hotkey_tx.send((m, vk));
-                    },
-                );
-            } else if let Some(idx) = device_ids.iter().find(|(id, _)| *id == ev.id).map(|(_, i)| *i) {
-                last_device = idx;
-                if active != Some(idx) {
-                    let _ = cmd_tx.send(Cmd::Start(idx));
-                    active = Some(idx);
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    unsafe { control_panel::show_panel(panel_hwnd) };
                 }
-                apply_state(&off_check, &device_checks, &tray, active);
+                _ => {}
             }
         }
 
-        // Hotkey chosen in the settings window: re-register and persist.
-        while let Ok((m, vk)) = hk_rx.try_recv() {
-            cur_mods = m;
-            cur_vk = vk;
-            set_hotkey(cur_mods, cur_vk);
-            cast::save_hotkey(cur_mods, cur_vk);
+        // 3. Tray Context Menu Item Clicks
+        while let Ok(ev) = menu_channel.try_recv() {
+            if ev.id == menu_map.quit_id {
+                let _ = cmd_tx.send(Cmd::Quit);
+                quit = true;
+            } else if ev.id == menu_map.panel_id {
+                unsafe { control_panel::show_panel(panel_hwnd) };
+            } else if ev.id == menu_map.toggle_id {
+                match &current_status {
+                    CastStatus::Streaming(_, _) => {
+                        let _ = cmd_tx.send(Cmd::Stop);
+                    }
+                    _ => {
+                        if !current_devices.is_empty() {
+                            let _ = cmd_tx.send(Cmd::Start(last_selected_idx));
+                        }
+                    }
+                }
+            } else if ev.id == menu_map.rescan_id {
+                let _ = cmd_tx.send(Cmd::Rescan);
+            } else if ev.id == menu_map.mute_id {
+                let _ = cmd_tx.send(Cmd::SetVolume(0.0));
+            } else if ev.id == menu_map.vol_25_id {
+                let _ = cmd_tx.send(Cmd::SetVolume(0.25));
+            } else if ev.id == menu_map.vol_50_id {
+                let _ = cmd_tx.send(Cmd::SetVolume(0.50));
+            } else if ev.id == menu_map.vol_75_id {
+                let _ = cmd_tx.send(Cmd::SetVolume(0.75));
+            } else if ev.id == menu_map.vol_100_id {
+                let _ = cmd_tx.send(Cmd::SetVolume(1.00));
+            } else if let Some((_, idx)) = menu_map.device_items.iter().find(|(id, _)| *id == ev.id) {
+                last_selected_idx = *idx;
+                let _ = cmd_tx.send(Cmd::Start(*idx));
+            }
         }
 
-        // True state from the control thread (corrects optimistic guesses).
-        while let Ok(st) = status_rx.try_recv() {
-            active = match st {
-                Status::Streaming(i) => {
-                    last_device = i;
-                    Some(i)
+        // 4. Hotkey update from settings
+        while let Ok((mods, vk)) = hk_rx.try_recv() {
+            cur_mods = mods;
+            cur_vk = vk;
+            set_hotkey(cur_mods, cur_vk);
+            config::save_hotkey(cur_mods, cur_vk);
+        }
+
+        // 5. Control Events from casting backend
+        let mut menu_needs_update = false;
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                ControlEvent::DevicesUpdated(devs) => {
+                    current_devices = devs;
+                    unsafe {
+                        let state_ptr = GetWindowLongPtrW(panel_hwnd, -21) as *mut PanelState;
+                        if !state_ptr.is_null() {
+                            (*state_ptr).update_devices(current_devices.clone());
+                            last_selected_idx = (*state_ptr).selected_idx;
+                        }
+                    }
+                    menu_needs_update = true;
                 }
-                Status::Stopped => None,
-            };
-            apply_state(&off_check, &device_checks, &tray, active);
+                ControlEvent::StatusChanged(st) => {
+                    current_status = st;
+                    match &current_status {
+                        CastStatus::Streaming(idx, name) => {
+                            last_selected_idx = *idx;
+                            let _ = tray.set_icon(Some(make_icon(true)));
+                            let tip = format!("HomePod Cast — 正在串流至: {name}");
+                            let _ = tray.set_tooltip(Some(tip));
+                        }
+                        CastStatus::Connecting(name) => {
+                            let _ = tray.set_icon(Some(make_icon(false)));
+                            let tip = format!("HomePod Cast — 正在连接: {name}...");
+                            let _ = tray.set_tooltip(Some(tip));
+                        }
+                        CastStatus::Stopped => {
+                            let _ = tray.set_icon(Some(make_icon(false)));
+                            let _ = tray.set_tooltip(Some("HomePod Cast — 空闲 (单击打开控制面板)"));
+                        }
+                        CastStatus::Error(e) => {
+                            let _ = tray.set_icon(Some(make_icon(false)));
+                            let tip = format!("HomePod Cast — 错误: {e}");
+                            let _ = tray.set_tooltip(Some(tip));
+                        }
+                    }
+
+                    unsafe {
+                        let state_ptr = GetWindowLongPtrW(panel_hwnd, -21) as *mut PanelState;
+                        if !state_ptr.is_null() {
+                            (*state_ptr).update_status(&current_status);
+                        }
+                    }
+                    menu_needs_update = true;
+                }
+                ControlEvent::VolumeChanged(v) => {
+                    current_volume = v;
+                    unsafe {
+                        let state_ptr = GetWindowLongPtrW(panel_hwnd, -21) as *mut PanelState;
+                        if !state_ptr.is_null() {
+                            (*state_ptr).update_volume(current_volume);
+                        }
+                    }
+                    menu_needs_update = true;
+                }
+                ControlEvent::Scanning(scanning) => {
+                    unsafe {
+                        let state_ptr = GetWindowLongPtrW(panel_hwnd, -21) as *mut PanelState;
+                        if !state_ptr.is_null() {
+                            (*state_ptr).update_scanning(scanning);
+                        }
+                    }
+                }
+            }
+        }
+
+        if menu_needs_update {
+            if let Ok(new_map) = build_tray_menu(&current_status, &current_devices, current_volume) {
+                tray.set_menu(Some(Box::new(new_map.menu.clone())));
+                menu_map = new_map;
+            }
         }
 
         if quit {
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+
+        std::thread::sleep(Duration::from_millis(30));
     }
 
-    unsafe { UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID) };
-    let _ = control.join();
-    // Guarantee termination even if a leaked library thread lingers.
+    unsafe {
+        UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+        PostQuitMessage(0);
+    }
+    let _ = control_handle.join();
     std::process::exit(0);
-}
-
-/// Reflect the current state in the check marks and tray icon.
-fn apply_state(off: &CheckMenuItem, devices: &[CheckMenuItem], tray: &TrayIcon, active: Option<usize>) {
-    off.set_checked(active.is_none());
-    for (i, c) in devices.iter().enumerate() {
-        c.set_checked(active == Some(i));
-    }
-    let _ = tray.set_icon(Some(make_icon(active.is_some())));
-}
-
-/// Owns the tokio runtime and the active session; reports state via `status_tx`.
-fn control_loop(cmd_rx: Receiver<Cmd>, dev_tx: Sender<Vec<String>>, status_tx: Sender<Status>) {
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-        Ok(rt) => rt,
-        Err(e) => {
-            tracing::error!("failed to start runtime: {e}");
-            let _ = dev_tx.send(Vec::new());
-            return;
-        }
-    };
-
-    let devices = rt
-        .block_on(cast::discover(Duration::from_secs(3)))
-        .unwrap_or_default();
-    let _ = dev_tx.send(devices.iter().map(|d| d.name.clone()).collect());
-
-    let mut session: Option<cast::Session> = None;
-    let mut volume = cast::load_volume();
-    let mut last_feedback = std::time::Instant::now();
-    loop {
-        match cmd_rx.recv_timeout(Duration::from_millis(1000)) {
-            Ok(Cmd::Start(idx)) => {
-                if let Some(s) = session.take() {
-                    rt.block_on(s.stop());
-                }
-                if let Some(dev) = devices.get(idx).cloned() {
-                    let name = dev.name.clone();
-                    match rt.block_on(cast::Session::start(dev, volume)) {
-                        Ok(s) => {
-                            tracing::info!("streaming to {name}");
-                            session = Some(s);
-                            last_feedback = std::time::Instant::now();
-                            let _ = status_tx.send(Status::Streaming(idx));
-                        }
-                        Err(e) => {
-                            tracing::error!("failed to start streaming to {name}: {e:#}");
-                            let _ = status_tx.send(Status::Stopped);
-                        }
-                    }
-                }
-            }
-            Ok(Cmd::Stop) => {
-                if let Some(s) = session.take() {
-                    rt.block_on(s.stop());
-                    tracing::info!("stopped");
-                }
-                let _ = status_tx.send(Status::Stopped);
-            }
-            Ok(Cmd::SetVolume(v)) => {
-                volume = v;
-                cast::save_volume(v);
-                if let Some(s) = session.as_mut() {
-                    rt.block_on(s.set_volume(v));
-                }
-            }
-            Ok(Cmd::Quit) => {
-                if let Some(s) = session.take() {
-                    rt.block_on(s.stop());
-                }
-                break;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-
-        // Periodic AirPlay keepalive — without it the HomePod tears down the
-        // session and audio stops after a short while.
-        if let Some(s) = session.as_mut() {
-            if last_feedback.elapsed() >= Duration::from_secs(2) {
-                rt.block_on(s.feedback());
-                last_feedback = std::time::Instant::now();
-            }
-        }
-    }
-    // The library leaks an infinite spawn_blocking task per session, so a normal
-    // runtime drop would hang. Force shutdown instead.
-    rt.shutdown_timeout(Duration::from_millis(300));
 }
 
 /// 32x32 teal icon: a filled disc when active, a hollow ring when stopped.
@@ -319,10 +399,10 @@ fn make_icon(filled: bool) -> Icon {
             };
             if inside {
                 let idx = ((y * size + x) * 4) as usize;
-                rgba[idx] = 0x1e;
-                rgba[idx + 1] = 0xb0;
-                rgba[idx + 2] = 0xa6;
-                rgba[idx + 3] = 0xff;
+                rgba[idx] = 0x14;     // R: Modern teal
+                rgba[idx + 1] = 0xb8; // G
+                rgba[idx + 2] = 0xa6; // B
+                rgba[idx + 3] = 0xff; // A
             }
         }
     }

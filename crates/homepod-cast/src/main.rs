@@ -3,15 +3,25 @@
 //! Run with no arguments to launch the system-tray app. Run `--list` to print
 //! discovered AirPlay devices and exit.
 
-// Use the Windows subsystem (no console window) for the normal tray app, but
-// keep a console when built for debugging via `--list`.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cast;
-mod settings_window;
+mod config;
+mod control;
+mod control_panel;
 mod tray;
+mod types;
 
 use std::time::Duration;
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -37,9 +47,9 @@ fn main() -> anyhow::Result<()> {
                 tracing::error!("no device found");
                 return;
             };
-            tracing::info!("selftest target: {} ({})", dev.name, dev.model);
+            tracing::info!("selftest target: {} ({})", dev.name, dev.friendly_model);
             tracing::info!("=== starting session ===");
-            match cast::Session::start(dev.clone(), cast::DEFAULT_VOLUME).await {
+            match cast::Session::start(dev.raw_device.clone(), cast::DEFAULT_VOLUME).await {
                 Ok(mut s) => {
                     let secs = 50u32;
                     tracing::info!("streaming for {secs}s with 2s keepalive (play audio now)");
@@ -56,8 +66,6 @@ fn main() -> anyhow::Result<()> {
             }
             tracing::info!("selftest complete");
         });
-        // The library leaks an infinite spawn_blocking task; force shutdown so
-        // we don't hang on runtime drop.
         rt.shutdown_timeout(Duration::from_millis(300));
         return Ok(());
     }
@@ -66,21 +74,37 @@ fn main() -> anyhow::Result<()> {
         let rt = tokio::runtime::Runtime::new()?;
         let devices = rt.block_on(cast::discover(Duration::from_secs(3)))?;
         if devices.is_empty() {
-            println!("No AirPlay devices found.");
+            println!("未发现局域网中的 AirPlay 设备 (No AirPlay devices found).");
         } else {
-            println!("AirPlay devices:");
+            println!("发现以下 AirPlay 音频设备:");
             for d in &devices {
-                let ipv4 = d.addresses.iter().find(|a| a.is_ipv4());
                 println!(
-                    "  {:<24} {:<18} {}",
+                    "  {:<26} {:<18} {:<16} {}",
                     d.name,
+                    d.friendly_model,
                     d.model,
-                    ipv4.map(|a| a.to_string()).unwrap_or_default()
+                    if d.ip.is_empty() { "-" } else { &d.ip }
                 );
             }
         }
         return Ok(());
     }
 
-    tray::run()
+    // Single-instance enforcement: if already running, focus existing window and exit
+    let mutex_name = wide("Local\\HomePodCastAppSingleInstance");
+    let _h_mutex = unsafe { CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr()) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let class_name = wide("HomePodCastControlPanel");
+        let existing = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
+        if !existing.is_null() {
+            unsafe {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
+        }
+        return Ok(());
+    }
+
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+    tray::run(start_minimized)
 }
