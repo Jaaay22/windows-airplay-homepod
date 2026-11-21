@@ -12,7 +12,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, LoadCursorW,
-    MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, CW_USEDEFAULT, IDC_ARROW, MB_ICONINFORMATION,
     MB_OK, SW_HIDE, SW_RESTORE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
@@ -326,7 +326,7 @@ pub fn create_panel(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: std::ptr::null_mut(),
+            hIcon: LoadIconW(hinstance, 1 as *const u16),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             hbrBackground: CreateSolidBrush(0x00201c1c), // Dark theme bg
             lpszMenuName: std::ptr::null(),
