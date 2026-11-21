@@ -1,4 +1,6 @@
 //! Background control thread owning the Tokio runtime and AirPlay session.
+//!
+//! Added for the AI-assisted HomePod Cast changes on 2026-11-21.
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};

@@ -2,6 +2,8 @@
 //!
 //! Run with no arguments to launch the system-tray app. Run `--list` to print
 //! discovered AirPlay devices and exit.
+//!
+//! Modified for the AI-assisted HomePod Cast changes on 2026-11-21.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

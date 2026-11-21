@@ -1,6 +1,8 @@
 //! Core casting logic: discovery, an AirPlay streaming session, and WASAPI
 //! loopback capture. Kept independent of any UI so it can be driven from the
 //! CLI (`--list`) or the system-tray control thread.
+//!
+//! Modified for the AI-assisted HomePod Cast changes on 2026-11-21.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};

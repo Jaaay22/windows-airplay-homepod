@@ -1,4 +1,6 @@
 //! Configuration persistence, autostart registry management, and Windows firewall helper.
+//!
+//! Added for the AI-assisted HomePod Cast changes on 2026-11-21.
 
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};

@@ -1,4 +1,6 @@
 //! Shared data types, commands, and events between UI and casting engine.
+//!
+//! Added for the AI-assisted HomePod Cast changes on 2026-11-21.
 
 use crate::cast::DiscoveredDevice;
 
